@@ -72,7 +72,7 @@ final class ConfigComments {
             Map.entry("d91995f7f7a15fd2aca993e3d31a562f74ba0f4d429d1314f11b0a472437fb7d",
                     OPERATOR_RULE),
             Map.entry("83df87444ffe68d2e371ee078691605542440431616da21013f4a728440c4408",
-                    "FlyCredit 1.0.0 — Paper / Purpur 26.3, Java 25"),
+                    "FlyCredit Paper / Purpur 26.3, Java 25"),
             Map.entry("e1520ae963c5fb5feda412286c8df20bb30bdfb628cb6e8c2600156fcba1c611", OWNER_RULE),
             Map.entry("47681ce76f26341381e76947b6d20d6271efa62e06754b25bf49476267a3c58e", OWNER_RULE),
             Map.entry("3e58c32b52c5ac7c581a0658f9172c1b0fa6c03455fcc983063764581371cb92", SUBCLAIM_RULE),
