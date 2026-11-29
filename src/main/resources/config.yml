@@ -1,4 +1,4 @@
-# FlyCredit 1.0.0 — Paper / Purpur 26.3, Java 25
+# FlyCredit Paper / Purpur 26.3, Java 25
 transfer:
   # LuckPerms groups that may receive credit through /flycredit give.
   # An empty list disables transfers. Players can still use their own flight credit.
