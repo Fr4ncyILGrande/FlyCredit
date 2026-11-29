@@ -1,5 +1,5 @@
 name: FlyCredit
-version: 1.0.0
+version: 1.0.1
 author: Fr4ncyILGrande
 main: it.flycredit.FlyCreditPlugin
 api-version: '26.3'
