@@ -4,6 +4,8 @@ import it.flycredit.core.Language;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.JoinConfiguration;
 import net.kyori.adventure.text.event.ClickEvent;
@@ -18,9 +20,23 @@ final class Chat {
     private static final Pattern SLOT = Pattern.compile("%([1-9][0-9]*)\\$s");
     private static final Component CHEVRON = Component.text(" » ", DARK_GRAY);
     private static final Component SEPARATOR = Component.text("  ·  ", DARK_GRAY);
-    private static final String ROOT = "/flycredit";
+
+    private static final Logger LOGGER = Logger.getLogger("FlyCredit");
 
     private Chat() {}
+
+    static void displayFailure(String operation, RuntimeException error) {
+        LOGGER.log(Level.WARNING, operation, error);
+    }
+
+    private static void deliver(CommandSender recipient, Component message) {
+        try {
+            recipient.sendMessage(message);
+        } catch (RuntimeException ex) {
+            // A closed chat transport must not interrupt another recipient or a committed operation.
+            displayFailure("Could not deliver a FlyCredit chat message.", ex);
+        }
+    }
 
     private static Language languageOf(CommandSender sender) {
         return sender instanceof Player player ? Language.forLocale(player.locale()) : Language.ENGLISH;
@@ -47,7 +63,7 @@ final class Chat {
         } else {
             body = format(language, key, tone(key), values);
         }
-        sender.sendMessage(Component.text("FlyCredit", AQUA).append(CHEVRON, body));
+        deliver(sender, Component.text("FlyCredit", AQUA).append(CHEVRON, body));
     }
 
     private static NamedTextColor tone(String key) {
@@ -69,20 +85,24 @@ final class Chat {
         private final Language language;
         private final List<Component> lines = new ArrayList<>();
 
+        Panel(CommandSender sender, String heading) {
+            this(sender, heading, null);
+        }
+
         Panel(CommandSender sender, String heading, String titleKey, Object... values) {
             this.sender = sender;
             language = languageOf(sender);
-            lines.add(Component.empty().append(Component.text(heading, AQUA, TextDecoration.BOLD),
-                    CHEVRON, format(language, titleKey, WHITE, values)));
+            Component title = Component.text(heading, AQUA, TextDecoration.BOLD);
+            lines.add(titleKey == null ? title
+                    : Component.empty().append(title, CHEVRON, format(language, titleKey, WHITE, values)));
         }
 
         void command(String usageKey, String descriptionKey) {
             String full = language.text(usageKey);
-            String tail = full.substring(ROOT.length() + 1);
             int argument = full.indexOf('<');
             if (argument < 0) argument = full.indexOf('[');
             String suggestion = argument < 0 ? full : full.substring(0, argument);
-            lines.add(Component.text(tail, AQUA).clickEvent(ClickEvent.suggestCommand(suggestion))
+            lines.add(Component.text(full, AQUA).clickEvent(ClickEvent.suggestCommand(suggestion))
                     .append(SEPARATOR, Component.text(language.text(descriptionKey), GRAY)));
         }
 
@@ -96,6 +116,6 @@ final class Chat {
 
         Language language() { return language; }
 
-        void send() { sender.sendMessage(Component.join(JoinConfiguration.newlines(), lines)); }
+        void send() { deliver(sender, Component.join(JoinConfiguration.newlines(), lines)); }
     }
 }

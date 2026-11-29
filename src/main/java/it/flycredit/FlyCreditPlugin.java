@@ -7,6 +7,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.event.*;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.plugin.PluginManager;
 import java.io.IOException;
@@ -21,55 +22,98 @@ public final class FlyCreditPlugin extends JavaPlugin implements Listener, Fligh
     private ClaimAccess claimAccess;
     private boolean failed;
     private volatile boolean stopping;
-    private CompletableFuture<Void> observing;
+    private volatile long generation;
+    private PlayerObservations observations;
     @Override public void onEnable() {
+        long startup = ++generation;
+        stopping = false;
+        failed = false;
         try {
+            if (database != null) {
+                database.close();
+                if (!current(startup)) return;
+                database = null;
+            }
+            observations = new PlayerObservations(this);
             // A declared dependency may have failed during onEnable. Check before
             // resolving its API or opening storage, even when the loader found its JAR.
-            requireDependencies(getServer().getPluginManager());
+            PluginManager manager = getServer().getPluginManager();
+            requireDependencies(manager);
+            if (!current(startup)) return;
             saveDefaultConfig();
+            var configPath = getDataFolder().toPath().resolve("config.yml");
+            if (!java.nio.file.Files.isRegularFile(configPath)) throw new IOException("Could not open config.yml.");
             try {
-                ConfigComments.update(getDataFolder().toPath().resolve("config.yml"));
-            } catch (IOException | org.bukkit.configuration.InvalidConfigurationException | org.yaml.snakeyaml.error.YAMLException ex) {
+                ConfigComments.update(configPath);
+            } catch (IOException ex) {
+                // A read-only but valid config can still be used when a comment update cannot be installed.
+                var existing = new org.bukkit.configuration.file.YamlConfiguration();
+                existing.load(configPath.toFile());
                 getLogger().warning("Could not update config.yml: " + ex.getMessage());
             }
+            reloadConfig();
             Set<String> groups = new TreeSet<>();
-            for (String name : getConfig().getStringList("transfer.allowed-recipient-groups")) {
-                if (!name.isBlank()) groups.add(name.strip().toLowerCase(Locale.ROOT));
+            Object recipients = getConfig().get("transfer.allowed-recipient-groups");
+            if (recipients instanceof List<?> entries) {
+                for (Object value : entries) {
+                    if (value instanceof String name && !name.isBlank()) groups.add(name.strip().toLowerCase(Locale.ROOT));
+                }
+            } else if (recipients != null) {
+                getLogger().warning("transfer.allowed-recipient-groups must be a YAML list. Transfers are disabled.");
             }
-            String mode = getConfig().getString("transfer.membership", "DIRECT");
+            String mode = getConfig().getString("transfer.membership", "DIRECT").strip().toUpperCase(Locale.ROOT);
             if (!Set.of("DIRECT", "INHERITED").contains(mode)) throw new IllegalArgumentException("transfer.membership must be DIRECT or INHERITED.");
-            playtime = new PlayTimeHook(getServer().getPluginManager().getPlugin("PlayTimeManager"), groups, mode.equals("INHERITED"), getLogger());
-            claimAccess = ClaimAccess.fromConfig(getConfig(), getLogger());
+            var ranks = new PlayTimeHook(manager.getPlugin("PlayTimeManager"), groups, mode.equals("INHERITED"), getLogger());
+            if (!current(startup)) return;
+            var claims = ClaimAccess.fromConfig(getConfig(), getLogger());
+            var service = new FlightService(this, claims);
+            if (!current(startup)) return;
+            playtime = ranks;
+            claimAccess = claims;
+            flight = service;
             database = new DatabaseWorker();
-            database.open(getDataFolder().toPath().resolve("flycredit.db"));
-            int recovered = database.submit(CreditStore::recoverSessions).get(15, TimeUnit.SECONDS);
-            if (recovered > 0) getLogger().info("Recovered interrupted flight sessions: " + recovered);
-            flight = new FlightService(this, claimAccess);
+            // Storage recovery precedes every accepted command or settlement in this worker's FIFO.
+            var opening = database.openAndRecover(configPath.resolveSibling("flycredit.db"));
             FlyCreditCommands commands = new FlyCreditCommands(this);
             for (String name : List.of("flycredit", "flycreditinfo", "flycreditadd")) {
-                Objects.requireNonNull(getCommand(name)).setExecutor(commands);
-                Objects.requireNonNull(getCommand(name)).setTabCompleter(commands);
+                var registered = Objects.requireNonNull(getCommand(name));
+                if (!current(startup)) return;
+                registered.setExecutor(commands);
+                registered.setTabCompleter(commands);
             }
-            getServer().getPluginManager().registerEvents(flight, this);
-            getServer().getPluginManager().registerEvents(commands, this);
-            getServer().getPluginManager().registerEvents(flight.landings(), this);
-            getServer().getOnlinePlayers().forEach(flight.landings()::resume);
-            getServer().getPluginManager().registerEvents(this, this);
-            getServer().getScheduler().runTaskTimer(this, () -> {
-                try { flight.tick(); } catch (Exception | LinkageError ex) { failClosed(ex); }
-            }, 1L, 1L);
-            getServer().getScheduler().runTaskTimer(this, () -> {
-                try { observeAll(); } catch (Exception | LinkageError ex) { failClosed(ex); }
-            }, 40L, 1200L);
+            for (Listener listener : List.of(service, commands, service.landings())) {
+                if (!current(startup)) return;
+                manager.registerEvents(listener, this);
+            }
+            for (Player player : List.copyOf(getServer().getOnlinePlayers())) {
+                if (!current(startup)) return;
+                service.restorePlayer(player);
+            }
+            if (!current(startup)) return;
+            manager.registerEvents(this, this);
+            if (!current(startup)) return;
+            getServer().getScheduler().runTaskTimer(this, currentTask(startup, service::tick), 1L, 1L);
+            if (!current(startup)) return;
+            getServer().getScheduler().runTaskTimer(this, currentTask(startup, observations::tick), 40L, 20L);
+            if (!current(startup)) return;
             String transfers = groups.isEmpty()
                     ? "Transfers are disabled. Set transfer.allowed-recipient-groups to enable /flycredit give."
                     : "Recipient groups: " + groups + " (" + mode + ").";
-            List<String> guestTypes = claimAccess.guestTypeIds();
+            List<String> guestTypes = claims.guestTypeIds();
             String access = guestTypes.isEmpty() ? "Only claim owners can fly."
                     : "Guests need one of these personal claim trust types: " + String.join(", ", guestTypes) + ".";
-            getLogger().info("FlyCredit enabled. " + access + " " + transfers);
+            opening.whenComplete((recovered, error) -> {
+                if (!current(startup)) return;
+                if (error != null) {
+                    getLogger().log(Level.SEVERE, "Could not open and recover FlyCredit storage.", causeOf(error));
+                    onMain(() -> { if (generation == startup) failClosed(error); });
+                } else {
+                    if (recovered > 0) getLogger().info("Recovered interrupted flight sessions: " + recovered);
+                    getLogger().info("FlyCredit enabled. " + access + " " + transfers);
+                }
+            });
         } catch (Exception | LinkageError ex) {
+            if (!current(startup)) return;
             getLogger().log(Level.SEVERE, "FlyCredit startup failed. Flight has not been enabled.", ex);
             getServer().getPluginManager().disablePlugin(this);
         }
@@ -86,32 +130,52 @@ public final class FlyCreditPlugin extends JavaPlugin implements Listener, Fligh
         }
     }
     @Override public void onDisable() {
+        long shutdown = ++generation;
         stopping = true;
+        var writer = database;
         try { if (flight != null) flight.stopAll(true); }
         finally {
-            if (database != null) {
-                try { database.close(); }
-                catch (Exception ex) { getLogger().log(Level.SEVERE, "Database shutdown did not finish. Reservations will be recovered on the next startup.", ex); }
+            if (writer != null) {
+                try {
+                    writer.close();
+                    if (database == writer) database = null;
+                } catch (Exception ex) {
+                    getLogger().log(Level.SEVERE, "Database shutdown did not finish. Reservations will be recovered on the next startup.", ex);
+                }
+            }
+            if (generation == shutdown) {
+                flight = null;
+                playtime = null;
+                claimAccess = null;
+                observations = null;
             }
         }
     }
+    private boolean current(long expected) { return !stopping && generation == expected; }
     public DatabaseWorker database() { return database; }
     public FlightService flight() { return flight; }
     public PlayTimeHook playtime() { return playtime; }
     ClaimAccess claimAccess() { return claimAccess; }
+    private Runnable currentTask(long scheduledGeneration, Runnable task) {
+        return () -> {
+            if (!current(scheduledGeneration)) return;
+            try { task.run(); } catch (Exception | LinkageError ex) {
+                if (current(scheduledGeneration)) failClosed(ex);
+            }
+        };
+    }
     public void onMain(Runnable task) {
+        long scheduledGeneration = generation;
         if (!isEnabled() || stopping) return;
-        try { getServer().getScheduler().runTask(this, () -> {
-            if (stopping) return;
-            try { task.run(); } catch (Exception | LinkageError ex) { failClosed(ex); }
-        }); }
+        try { getServer().getScheduler().runTask(this, currentTask(scheduledGeneration, task)); }
         catch (org.bukkit.plugin.IllegalPluginAccessException ignored) { /* Stopping; outstanding reserves recover at boot. */ }
     }
     public <T> void persist(DatabaseWorker.Operation<T> op) {
+        long owner = generation;
         database.critical(op).whenComplete((result, error) -> {
             if (error != null) {
                 getLogger().log(Level.SEVERE, "FlyCredit could not save pending changes.", error);
-                onMain(() -> failClosed(error));
+                onMain(() -> { if (current(owner)) failClosed(error); });
             }
         });
     }
@@ -119,10 +183,20 @@ public final class FlyCreditPlugin extends JavaPlugin implements Listener, Fligh
         Chat.notice(sender, key, arguments);
     }
     public void report(CommandSender sender, Throwable error) {
-        Throwable cause = error;
-        while (cause.getCause() != null && (cause instanceof CompletionException || cause instanceof ExecutionException)) cause = cause.getCause();
-        if (cause instanceof CreditException errorMessage) message(sender, errorMessage.key(), errorMessage.arguments());
-        else { message(sender, "error.unexpected"); failClosed(cause); }
+        Throwable cause = causeOf(error);
+        if (cause instanceof CreditException expected) {
+            message(sender, expected.key(), expected.arguments());
+            return;
+        }
+        try { message(sender, "error.unexpected"); }
+        catch (RuntimeException | LinkageError chatError) {
+            if (chatError != cause) cause.addSuppressed(chatError);
+        } finally { failClosed(cause); }
+    }
+    static Throwable causeOf(Throwable error) {
+        while (error.getCause() != null && (error instanceof CompletionException || error instanceof ExecutionException))
+            error = error.getCause();
+        return error;
     }
     public void failClosed(Throwable error) {
         if (failed) return;
@@ -135,23 +209,14 @@ public final class FlyCreditPlugin extends JavaPlugin implements Listener, Fligh
     }
     public Player onlinePlayer(UUID id) { return getServer().getPlayer(id); }
     public void dependencyLost() { getServer().getPluginManager().disablePlugin(this); }
-    private void observeAll() {
-        if (observing != null && !observing.isDone()) return;
-        List<CreditStore.Observation> snapshots = getServer().getOnlinePlayers().stream()
-                .map(p -> new CreditStore.Observation(p.getUniqueId(), p.getName(), playtime.playtimeTicks(p))).toList();
-        if (snapshots.isEmpty()) return;
-        observing = database.submit(s -> { s.observeAll(snapshots); return null; });
-        observing.whenComplete((result, error) -> {
-            if (error != null) onMain(() -> report(getServer().getConsoleSender(), error));
-        });
-    }
     public void observe(Player p) {
-        UUID id = p.getUniqueId(); String name = p.getName(); Long ticks = playtime.playtimeTicks(p);
-        database.submit(s -> { s.observe(id, name, ticks); return null; })
-                .whenComplete((result, error) -> { if (error != null) onMain(() -> report(getServer().getConsoleSender(), error)); });
+        if (observations != null) observations.add(p);
     }
     @EventHandler public void join(PlayerJoinEvent e) {
-        // PTM loads its online cache asynchronously on join; later periodic snapshots fill gaps.
-        getServer().getScheduler().runTaskLater(this, () -> { if (e.getPlayer().isOnline()) observe(e.getPlayer()); }, 40L);
+        // The shared sampler retries missing PTM data during the next full pass.
+        observe(e.getPlayer());
+    }
+    @EventHandler public void quit(PlayerQuitEvent e) {
+        if (observations != null) observations.remove(e.getPlayer());
     }
 }

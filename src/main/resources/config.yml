@@ -23,5 +23,5 @@ storage:
 # Subclaims with parent inheritance enabled also accept the configured personal trust types from their parents.
 # Public, group, or clan trust alone does not grant flight.
 # Operators and administrators must meet the same claim requirements.
-# Credit is spent only while flying in an eligible claim.
+# Reserved credit is spent while airborne in an eligible claim, including while falling.
 # PlayTimeManager tracks playtime and manages rank promotions.

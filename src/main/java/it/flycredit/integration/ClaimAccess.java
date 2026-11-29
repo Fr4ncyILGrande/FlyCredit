@@ -5,6 +5,7 @@ import com.griefdefender.api.claim.Claim;
 import com.griefdefender.api.claim.TrustType;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -81,16 +82,18 @@ public final class ClaimAccess {
         if (player.equals(claim.getOwnerUniqueId())) return true;
         if (guestTypes.isEmpty()) return false;
 
-        for (int depth = 0; depth < 64; depth++) {
+        Set<UUID> ancestors = null;
+        while (true) {
             // An explicit UUID grant is scoped to this claim. Global permission bypasses are irrelevant.
             for (TrustType type : guestTypes) {
                 if (claim.getUserTrusts(type).contains(player)) return true;
             }
             var data = claim.getData();
             if (data == null || !data.doesInheritParent()) return false;
+            if (ancestors == null) ancestors = new HashSet<>();
+            if (!ancestors.add(claim.getUniqueId())) return false;
             claim = claim.getParent();
             if (!playerClaim(claim)) return false;
         }
-        return false;
     }
 }

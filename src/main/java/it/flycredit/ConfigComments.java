@@ -3,6 +3,7 @@ package it.flycredit;
 import it.flycredit.integration.ClaimAccess;
 import java.io.IOException;
 import java.io.StringReader;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -10,14 +11,26 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.IdentityHashMap;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.comments.CommentType;
 import org.yaml.snakeyaml.events.CommentEvent;
+import org.yaml.snakeyaml.events.DocumentEndEvent;
+import org.yaml.snakeyaml.events.ScalarEvent;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.yaml.snakeyaml.representer.Representer;
+import org.yaml.snakeyaml.nodes.MappingNode;
+import org.yaml.snakeyaml.nodes.NodeTuple;
+import org.yaml.snakeyaml.nodes.ScalarNode;
+import org.yaml.snakeyaml.nodes.Tag;
 
 /** Updates stock comments and installs newly introduced settings in existing configurations. */
 final class ConfigComments {
@@ -77,7 +90,13 @@ final class ConfigComments {
         if (!Files.isRegularFile(config)) return;
         Path target = config.toRealPath();
         String original = Files.readString(target);
-        String updated = addMissingTrustSetting(translateStockComments(original));
+        var options = new LoaderOptions();
+        options.setAllowDuplicateKeys(false);
+        // Reject ambiguous input before a YAML round-trip can discard an administrator's settings.
+        var safe = new Yaml(new SafeConstructor(options));
+        Object values = safe.load(original);
+        validateSettings(values, new IdentityHashMap<>());
+        String updated = addMissingTrustSetting(translateStockComments(original), values, safe);
         if (original.equals(updated)) return;
         Path staged = Files.createTempFile(target.getParent(), ".flycredit-config-", ".tmp");
         try {
@@ -91,7 +110,26 @@ final class ConfigComments {
         }
     }
 
-    private static String addMissingTrustSetting(String source) throws InvalidConfigurationException {
+    // Bukkit expands sections recursively. Shared YAML settings are valid; a path back to
+    // an ancestor cannot be represented by a Bukkit configuration section.
+    static void validateSettings(Object value, IdentityHashMap<Object, Boolean> visited) throws InvalidConfigurationException {
+        if (!(value instanceof Map<?, ?> || value instanceof Iterable<?>)) return;
+        Boolean complete = visited.putIfAbsent(value, false);
+        if (complete != null) {
+            if (!complete) throw new InvalidConfigurationException("Recursive configuration references are not supported.");
+            return;
+        }
+        if (value instanceof Map<?, ?> map) {
+            for (var entry : map.entrySet()) {
+                validateSettings(entry.getKey(), visited);
+                validateSettings(entry.getValue(), visited);
+            }
+        } else for (Object entry : (Iterable<?>) value) validateSettings(entry, visited);
+        visited.put(value, true);
+    }
+
+    private static String addMissingTrustSetting(String source, Object values, Yaml safe) throws InvalidConfigurationException, IOException {
+        if (values == null) return extendEmptyDocument(source, safe);
         // Load the file itself: the plugin's bundled defaults must not mask a missing on-disk setting.
         var config = new YamlConfiguration();
         config.loadFromString(source);
@@ -99,15 +137,88 @@ final class ConfigComments {
         if (config.contains("flight") && !config.isConfigurationSection("flight")) {
             throw new InvalidConfigurationException("The flight setting must be a YAML section.");
         }
-        config.set(ClaimAccess.TRUST_SETTING, List.of());
-        config.setComments(ClaimAccess.TRUST_SETTING, List.of(
-                "Personal GriefDefender trust types that allow guests to fly in someone else's claim.",
-                "Leave empty for owners only. Use type IDs from GriefDefender and restart after editing."));
-        return config.saveToString();
+        // Bukkit's configuration paths split literal dots and omit explicit nulls on save.
+        // Extend the YAML document itself and independently verify every original setting.
+        if (!(values instanceof Map<?, ?> original)) throw new InvalidConfigurationException("The configuration must be a YAML mapping.");
+        if (original.containsKey(ClaimAccess.TRUST_SETTING)) return source;
+        var expectedFlight = new LinkedHashMap<Object, Object>();
+        if (original.get("flight") instanceof Map<?, ?> previous) {
+            // Bukkit omits explicit nulls. An empty guest setting already means owners only.
+            if (previous.containsKey("allowed-trust-types")) return source;
+            expectedFlight.putAll(previous);
+        }
+        expectedFlight.put("allowed-trust-types", List.of());
+        var expected = new LinkedHashMap<Object, Object>(original);
+        expected.put("flight", expectedFlight);
+        var input = new LoaderOptions().setProcessComments(true);
+        var output = new DumperOptions();
+        output.setDefaultFlowStyle(DumperOptions.FlowStyle.BLOCK);
+        output.setProcessComments(true);
+        var yaml = new Yaml(new SafeConstructor(input),
+                new Representer(output), output, input);
+        var root = (MappingNode) yaml.compose(new StringReader(source));
+        addTrustNode(yaml, root, expectedFlight);
+        var writer = new StringWriter();
+        yaml.serialize(root, writer);
+        String result = writer.toString();
+        if (!sameSettings(expected, safe.load(result))) throw new IOException("Could not add the guest flight setting while preserving all existing configuration values.");
+        return result;
+    }
+
+    private static String extendEmptyDocument(String source, Yaml safe) throws InvalidConfigurationException {
+        int end = source.length();
+        for (var event : safe.parse(new StringReader(source))) {
+            if (event instanceof ScalarEvent scalar
+                    && scalar.getStartMark().getIndex() != scalar.getEndMark().getIndex())
+                throw new InvalidConfigurationException("The configuration must be a YAML mapping.");
+            if (event instanceof DocumentEndEvent boundary && boundary.getExplicit())
+                end = source.offsetByCodePoints(0, boundary.getStartMark().getIndex());
+        }
+        String header = source.substring(0, end);
+        String eol = source.contains("\r\n") ? "\r\n" : "\n";
+        String newline = header.isEmpty() || header.endsWith("\n") || header.endsWith("\r") ? "" : eol;
+        return header + newline + "flight:" + eol + "  allowed-trust-types: []" + eol + source.substring(end);
+    }
+
+    private static void addTrustNode(Yaml yaml, MappingNode root, Map<?, ?> expectedFlight) {
+        var setting = ((MappingNode) yaml.compose(new StringReader("""
+                # Personal GriefDefender trust types for guest flight. Leave empty for owners only.
+                allowed-trust-types: []
+                """))).getValue().getFirst();
+        var entry = root.getValue().listIterator();
+        while (entry.hasNext()) {
+            NodeTuple tuple = entry.next();
+            if (!(tuple.getKeyNode() instanceof ScalarNode key) || !key.getValue().equals("flight")) continue;
+            if (tuple.getValueNode() instanceof MappingNode flight && flight.getAnchor() == null) {
+                flight.getValue().add(setting);
+            } else {
+                // Keep a shared anchor intact for every other consumer of the old mapping.
+                var fields = new ArrayList<NodeTuple>();
+                if (tuple.getValueNode() instanceof MappingNode shared) {
+                    var merge = new ScalarNode(Tag.MERGE, "<<", null, null, DumperOptions.ScalarStyle.PLAIN);
+                    fields.add(new NodeTuple(merge, shared));
+                }
+                fields.add(setting);
+                entry.set(new NodeTuple(key, new MappingNode(Tag.MAP, fields, DumperOptions.FlowStyle.BLOCK)));
+            }
+            return;
+        }
+        root.getValue().add(new NodeTuple(yaml.represent("flight"), yaml.represent(expectedFlight)));
+    }
+
+    private static boolean sameSettings(Object previous, Object next) {
+        if (previous instanceof Map<?, ?> a && next instanceof Map<?, ?> b)
+            return a.keySet().equals(b.keySet()) && a.entrySet().stream()
+                    .allMatch(entry -> sameSettings(entry.getValue(), b.get(entry.getKey())));
+        if (previous instanceof List<?> a && next instanceof List<?> b) {
+            if (a.size() != b.size()) return false;
+            for (int i = 0; i < a.size(); i++) if (!sameSettings(a.get(i), b.get(i))) return false;
+            return true;
+        }
+        return java.util.Objects.deepEquals(previous, next);
     }
 
     static String translateStockComments(String source) {
-        String[] lines = source.split("(?<=\\n)|(?<=\\r)(?!\\n)", -1);
         var parser = new Yaml(new LoaderOptions().setProcessComments(true));
         MessageDigest digest;
         try {
@@ -115,19 +226,29 @@ final class ConfigComments {
         } catch (NoSuchAlgorithmException ex) {
             throw new IllegalStateException(ex);
         }
+        StringBuilder translated = null;
+        int markIndex = 0, charIndex = 0, copied = 0;
         for (var event : parser.parse(new StringReader(source))) {
             if (!(event instanceof CommentEvent comment) || comment.getCommentType() != CommentType.BLOCK) continue;
             String value = comment.getValue().strip();
             String hash = HexFormat.of().formatHex(digest.digest(value.getBytes(StandardCharsets.UTF_8)));
             String english = ENGLISH_REPLACEMENTS.get(hash);
             if (english == null) continue;
-            int row = comment.getStartMark().getLine();
-            if (row >= lines.length) continue;
-            String line = lines[row];
-            int start = line.indexOf('#');
-            if (start < 0 || !line.substring(start + 1).strip().equals(value)) continue;
-            lines[row] = line.substring(0, start) + "# " + english + line.substring(line.stripTrailing().length());
+            // SnakeYAML indexes Unicode code points. Copy the exact source range, including
+            // supplementary characters, original indentation, trailing space and YAML line endings.
+            int begin = comment.getStartMark().getIndex();
+            int end = comment.getEndMark().getIndex();
+            int start = source.offsetByCodePoints(charIndex, begin - markIndex);
+            int stop = source.offsetByCodePoints(start, end - begin);
+            markIndex = end;
+            charIndex = stop;
+            if (start < copied || start >= stop || source.charAt(start) != '#') continue;
+            String raw = source.substring(start + 1, stop);
+            if (!raw.strip().equals(value)) continue;
+            if (translated == null) translated = new StringBuilder(source.length());
+            translated.append(source, copied, start).append("# ").append(english);
+            copied = start + 1 + raw.stripTrailing().length();
         }
-        return String.join("", lines);
+        return translated == null ? source : translated.append(source, copied, source.length()).toString();
     }
 }

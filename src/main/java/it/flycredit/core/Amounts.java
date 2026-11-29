@@ -1,6 +1,5 @@
 package it.flycredit.core;
 
-import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -11,6 +10,7 @@ public final class Amounts {
     private static final Pattern DURATION = Pattern.compile("([0-9]+)(?:[mM]|[.,]([0-5][0-9]))?");
 
     public static long minutes(String text) {
+        if (text == null) throw new CreditException("amount.format");
         Matcher duration = DURATION.matcher(text);
         if (!duration.matches()) throw new CreditException("amount.format");
         try {
@@ -26,13 +26,14 @@ public final class Amounts {
     }
     public static String format(long millis) {
         long seconds = Math.max(0, millis) / 1000;
-        if (seconds >= 3600) return String.format(Locale.ROOT, "%dh %02dm %02ds", seconds / 3600, seconds / 60 % 60, seconds % 60);
-        if (seconds >= 60) return String.format(Locale.ROOT, "%dm %02ds", seconds / 60, seconds % 60);
+        if (seconds >= 3600) return seconds / 3600 + "h " + twoDigits(seconds / 60 % 60) + "m " + twoDigits(seconds % 60) + "s";
+        if (seconds >= 60) return seconds / 60 + "m " + twoDigits(seconds % 60) + "s";
         return seconds + "s";
     }
     public static String clock(long millis) {
         long seconds = Math.ceilDiv(Math.max(0, millis), 1000);
-        if (seconds >= 3600) return String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60);
-        return String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
+        if (seconds >= 3600) return seconds / 3600 + ":" + twoDigits(seconds / 60 % 60) + ":" + twoDigits(seconds % 60);
+        return twoDigits(seconds / 60) + ":" + twoDigits(seconds % 60);
     }
+    private static String twoDigits(long value) { return value < 10 ? "0" + value : Long.toString(value); }
 }

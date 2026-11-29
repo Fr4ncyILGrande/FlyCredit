@@ -6,6 +6,19 @@ import org.junit.jupiter.params.provider.ValueSource;
 import static org.junit.jupiter.api.Assertions.*;
 
 class AmountsTest {
+    @Test void compactFormattingMatchesTheExistingDisplayAcrossAllTimeBoundaries() {
+        var locale = java.util.Locale.ROOT;
+        for (long millis : new long[]{-1, 0, 1, 999, 1_000, 9_999, 59_000, 59_001, 60_001, 599_000,
+                3_599_000, 3_599_001, 3_600_000, 36_000_000, Amounts.MAX_MILLIS, Long.MAX_VALUE}) {
+            long seconds = Math.max(0, millis) / 1_000;
+            String chat = seconds >= 3_600 ? String.format(locale, "%dh %02dm %02ds", seconds / 3_600, seconds / 60 % 60, seconds % 60)
+                    : seconds >= 60 ? String.format(locale, "%dm %02ds", seconds / 60, seconds % 60) : seconds + "s";
+            long up = Math.ceilDiv(Math.max(0, millis), 1_000L);
+            String bar = up >= 3_600 ? String.format(locale, "%d:%02d:%02d", up / 3_600, up / 60 % 60, up % 60)
+                    : String.format(locale, "%02d:%02d", up / 60, up % 60);
+            assertEquals(chat, Amounts.format(millis)); assertEquals(bar, Amounts.clock(millis));
+        }
+    }
     @Test void formatsChatDurationsWithoutEmptyHoursAndRoundsTheCountdownUp() {
         assertEquals("5s", Amounts.format(5000));
         assertEquals("1m 54s", Amounts.format(114_000));

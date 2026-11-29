@@ -166,5 +166,20 @@ class ClaimAccessTest {
         when(claim.getData()).thenReturn(data);
         when(claim.getParent()).thenReturn(claim);
         assertFalse(access.allowed(player, claim));
+        verify(claim, atMost(2)).getParent();
+    }
+    @Test void validDeepInheritanceHasNoArbitraryDepthCutoff() {
+        var inherit = mock(com.griefdefender.api.data.ClaimData.class);
+        when(inherit.doesInheritParent()).thenReturn(true);
+        Claim current = claim;
+        for (int depth = 0; depth < 80; depth++) {
+            Claim parent = mock(Claim.class);
+            when(current.getUniqueId()).thenReturn(new UUID(0, depth + 1));
+            when(current.getData()).thenReturn(inherit);
+            when(current.getParent()).thenReturn(parent);
+            current = parent;
+        }
+        when(current.getUserTrusts(manager)).thenReturn(Set.of(player));
+        assertTrue(access.allowed(player, claim));
     }
 }

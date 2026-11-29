@@ -8,6 +8,7 @@ import java.util.UUID;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.PluginManager;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -45,6 +46,20 @@ class CommandPresentationTest {
         when(player.hasPermission("flycredit.pay")).thenReturn(true);
     }
 
+    @Test void aDisconnectDuringTabCompletionLeavesOtherEligiblePlayersVisible() {
+        var first = mock(Player.class);
+        var second = mock(Player.class);
+        when(first.getName()).thenReturn("Alex"); when(second.getName()).thenReturn("Beth");
+        var online = new ArrayList<>(List.of(first, second));
+        doReturn(online).when(server).getOnlinePlayers();
+        when(player.canSee(any(Player.class))).thenReturn(true);
+        when(ranks.canReceive(first)).thenAnswer(call -> { online.remove(second); return true; });
+        when(first.isOnline()).thenReturn(true);
+        when(second.isOnline()).thenAnswer(call -> online.contains(second));
+        when(ranks.canReceive(second)).thenReturn(true);
+        assertEquals(List.of("Alex"), commands.onTabComplete(player, command, "flycredit", new String[]{"give", ""}));
+    }
+
     @Test void rootSuggestionsHideTechnicalNamesAndPreserveOtherPlugins() {
         var entries = new ArrayList<>(List.of("flycredit", "fc", "flycreditadd", "flycreditinfo",
                 "flycredit:flycredit", "flycredit:flycreditadd", "flycredit:flycreditinfo", "flycredit:fc",
@@ -75,35 +90,57 @@ class CommandPresentationTest {
     @Test void giftSuggestionsRespectVisibilityEligibilityAndSenderPermission() {
         Player eligible = mock(Player.class), hidden = mock(Player.class), blocked = mock(Player.class);
         when(eligible.getName()).thenReturn("Alex");
+        when(player.getName()).thenReturn("Sender");
+        when(hidden.getName()).thenReturn("Hidden");
+        when(eligible.isOnline()).thenReturn(true);
         when(player.canSee(eligible)).thenReturn(true);
         when(player.canSee(blocked)).thenReturn(true);
         when(ranks.canReceive(eligible)).thenReturn(true);
+        when(blocked.getName()).thenReturn("Nico");
         doReturn(List.of(player, eligible, hidden, blocked)).when(server).getOnlinePlayers();
         assertEquals(List.of("Alex"), commands.onTabComplete(player, command, "flycredit", new String[]{"give", ""}));
         verify(ranks, never()).canReceive(hidden);
+        clearInvocations(ranks, player);
+        assertEquals(List.of("Alex"), commands.onTabComplete(player, command, "flycredit", new String[]{"give", "al"}));
+        verify(ranks, never()).canReceive(blocked);
+        verify(player, never()).canSee(blocked);
         when(player.hasPermission("flycredit.pay")).thenReturn(false);
         assertTrue(commands.onTabComplete(player, command, "flycredit", new String[]{"give", ""}).isEmpty());
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"it-IT", "en-GB"})
-    void helpIsOnePanelWithAColoredClickableRowForEachAvailableCommand(String locale) {
+    @CsvSource({"it-IT, false", "it-IT, true", "en-GB, false", "en-GB, true", "fr-FR, true"})
+    void helpIsOnePanelWithAColoredClickableRowForEachAvailableCommand(String locale, boolean explicitHelp) {
         boolean italian = locale.startsWith("it");
         when(player.locale()).thenReturn(Locale.forLanguageTag(locale));
-        commands.onCommand(player, command, "flycredit", new String[]{});
+        commands.onCommand(player, command, "flycredit", explicitHelp ? new String[]{"help"} : new String[]{});
         Component panel = capture(player);
-        String display = plain(panel);
-        assertEquals(italian ? "/flycredit » Comandi" : "/flycredit » Commands", display.lines().findFirst().orElseThrow());
-        assertEquals(6, display.lines().count());
-        assertEquals(display.indexOf("/flycredit"), display.lastIndexOf("/flycredit"));
-        assertFalse(display.contains("Fr4ncyILGrande"));
-        assertFalse(display.contains("1.30"));
-        assertFalse(display.contains("diagnostics"));
-        String label = italian ? "give <giocatore> <minuti>" : "give <player> <minutes>";
-        Component give = part(panel, label);
-        assertEquals(ClickEvent.suggestCommand("/flycredit give "), give.clickEvent());
-        assertEquals(NamedTextColor.AQUA, give.color());
-        assertEquals(NamedTextColor.GRAY, part(panel, italian ? "Regala tempo di volo" : "Give flight time").color());
+        var expected = italian ? List.of(
+                "FlyCredit",
+                "/flycredit <minuti>  ·  Avvia un volo a tempo",
+                "/flycredit off  ·  Termina il volo",
+                "/flycredit info  ·  Consulta il credito e il tempo di volo",
+                "/flycredit give <giocatore> <minuti>  ·  Regala tempo di volo",
+                "/flycredit help  ·  Mostra questo elenco")
+                : List.of(
+                "FlyCredit",
+                "/flycredit <minutes>  ·  Start a timed flight",
+                "/flycredit off  ·  End your flight",
+                "/flycredit info  ·  View your credit and flight time",
+                "/flycredit give <player> <minutes>  ·  Give flight time",
+                "/flycredit help  ·  Show this list");
+        assertEquals(expected, plain(panel).lines().toList());
+        Component heading = part(panel, "FlyCredit");
+        assertEquals(NamedTextColor.AQUA, heading.color());
+        assertEquals(TextDecoration.State.TRUE, heading.decoration(TextDecoration.BOLD));
+        var suggestions = List.of("/flycredit ", "/flycredit off", "/flycredit info", "/flycredit give ", "/flycredit help");
+        for (int i = 0; i < suggestions.size(); i++) {
+            String[] entry = expected.get(i + 1).split("  ·  ");
+            Component syntax = part(panel, entry[0]);
+            assertEquals(ClickEvent.suggestCommand(suggestions.get(i)), syntax.clickEvent());
+            assertEquals(NamedTextColor.AQUA, syntax.color());
+            assertEquals(NamedTextColor.GRAY, part(panel, entry[1]).color());
+        }
         verify(plugin, never()).getPluginMeta();
         verify(plugin, never()).database();
     }
@@ -114,21 +151,42 @@ class CommandPresentationTest {
         when(ranks.recipientGroups()).thenReturn(Set.of());
         when(player.hasPermission("flycredit.use")).thenReturn(false);
         commands.onCommand(player, command, "fc", new String[]{"help"});
-        assertEquals(List.of("/flycredit » Commands", "info  ·  View your credit and flight time",
-                "help  ·  Show this list"), plain(capture(player)).lines().toList());
+        assertEquals(List.of("FlyCredit", "/flycredit info  ·  View your credit and flight time",
+                "/flycredit help  ·  Show this list"), plain(capture(player)).lines().toList());
         assertEquals(List.of("help", "info"), commands.onTabComplete(player, command, "fc", new String[]{""}));
         when(flight.busy(player.getUniqueId())).thenReturn(true);
         assertEquals(List.of("help", "info", "off"), commands.onTabComplete(player, command, "fc", new String[]{""}));
     }
 
-    @Test void adminHelpShowsOneInfoRowWithAnOptionalTarget() {
+    @ParameterizedTest
+    @ValueSource(strings = {"it-IT", "en-GB"})
+    void adminHelpShowsOneInfoRowWithAnOptionalTarget(String locale) {
+        boolean italian = locale.startsWith("it");
+        when(player.locale()).thenReturn(Locale.forLanguageTag(locale));
         when(player.hasPermission("flycredit.admin")).thenReturn(true);
         commands.onCommand(player, command, "flycredit", new String[]{"help"});
-        List<String> lines = plain(capture(player)).lines().toList();
-        assertEquals(1, lines.stream().filter(line -> line.startsWith("info")).count());
-        assertTrue(lines.stream().anyMatch(line -> line.startsWith("info [player]")));
-        assertTrue(lines.stream().anyMatch(line -> line.startsWith("add <player> <minutes>")));
-        assertTrue(lines.stream().anyMatch(line -> line.startsWith("diagnostics")));
+        Component panel = capture(player);
+        List<String> lines = plain(panel).lines().toList();
+        assertEquals(1, lines.stream().filter(line -> line.startsWith("/flycredit info")).count());
+        assertTrue(lines.contains(italian ? "/flycredit info [giocatore]  ·  Consulta credito e tempo di volo"
+                : "/flycredit info [player]  ·  View flight credit and usage"));
+        assertTrue(lines.contains(italian ? "/flycredit add <giocatore> <minuti>  ·  Assegna credito di volo"
+                : "/flycredit add <player> <minutes>  ·  Grant flight credit"));
+        assertTrue(lines.contains(italian ? "/flycredit diagnostics  ·  Controlla lo stato del plugin"
+                : "/flycredit diagnostics  ·  Check plugin status"));
+        assertEquals(ClickEvent.suggestCommand("/flycredit info "),
+                part(panel, italian ? "/flycredit info [giocatore]" : "/flycredit info [player]").clickEvent());
+    }
+
+    @Test void consoleHelpShowsTheRequiredTargetAndOnlyAvailableCommands() {
+        var console = mock(ConsoleCommandSender.class);
+        when(console.hasPermission("flycredit.admin")).thenReturn(true);
+        commands.onCommand(console, command, "flycredit", new String[]{"help"});
+        assertEquals(List.of("FlyCredit",
+                "/flycredit info <player>  ·  View a player’s account",
+                "/flycredit add <player> <minutes>  ·  Grant flight credit",
+                "/flycredit diagnostics  ·  Check plugin status",
+                "/flycredit help  ·  Show this list"), plain(capture(console)).lines().toList());
     }
 
     @ParameterizedTest
@@ -170,9 +228,7 @@ class CommandPresentationTest {
         when(player.locale()).thenReturn(Locale.forLanguageTag(locale));
         when(player.hasPermission("flycredit.admin")).thenReturn(true);
         var manager = mock(PluginManager.class);
-        var config = new YamlConfiguration();
-        config.set("transfer.membership", "INHERITED");
-        when(plugin.getConfig()).thenReturn(config);
+        when(ranks.inheritedRecipients()).thenReturn(true);
         when(server.getPluginManager()).thenReturn(manager);
         when(server.getVersion()).thenReturn("Paper 26.3");
         var claims = mock(it.flycredit.integration.ClaimAccess.class, withSettings().mockMaker(MockMakers.INLINE));
@@ -184,5 +240,38 @@ class CommandPresentationTest {
         assertTrue(message.contains(italian ? "anche gruppi ereditati" : "includes inherited groups"));
         assertTrue(message.contains(italian ? "Diagnostica" : "Diagnostics"));
         assertFalse(message.contains("INHERITED"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"permission", "retired"})
+    void aRankLookupCannotOfferPrivateCompletionsAfterAccessChanges(String change) {
+        var first = mock(Player.class);
+        var second = mock(Player.class);
+        when(first.getName()).thenReturn("Alex"); when(second.getName()).thenReturn("Beth");
+        when(first.isOnline()).thenReturn(true); when(second.isOnline()).thenReturn(true);
+        when(player.canSee(any(Player.class))).thenReturn(true);
+        doReturn(List.of(first, second)).when(server).getOnlinePlayers();
+        when(ranks.canReceive(first)).thenAnswer(call -> {
+            if (change.equals("permission")) doReturn(false).when(player).hasPermission("flycredit.pay");
+            else doReturn(null).when(plugin).playtime();
+            return true;
+        });
+        when(ranks.canReceive(second)).thenReturn(true);
+        assertTrue(commands.onTabComplete(player, command, "flycredit", new String[]{"give", ""}).isEmpty());
+    }
+
+    @Test void anUnavailableChatTransportDoesNotEscalateAHelpRequestToAStorageFault() {
+        doThrow(new IllegalStateException("Chat transport unavailable")).when(player).sendMessage(any(Component.class));
+        commands.onCommand(player, command, "flycredit", new String[]{"help"});
+        verify(plugin, never()).report(any(), any());
+    }
+
+    @Test void diagnosticsRechecksAdminAccessAfterCallingTheRankProvider() {
+        when(player.hasPermission("flycredit.admin")).thenReturn(true);
+        when(server.getPluginManager()).thenReturn(mock(PluginManager.class)); when(server.getVersion()).thenReturn("Paper 26.3");
+        when(plugin.claimAccess()).thenReturn(mock(it.flycredit.integration.ClaimAccess.class, withSettings().mockMaker(MockMakers.INLINE)));
+        when(ranks.canReceive(player)).thenAnswer(call -> { doReturn(false).when(player).hasPermission("flycredit.admin"); return true; });
+        commands.onCommand(player, command, "flycredit", new String[]{"diagnostics"});
+        assertEquals("FlyCredit » You don’t have access to this command.", plain(capture(player)));
     }
 }
